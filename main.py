@@ -10,6 +10,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import tempfile
 import urllib.request
 from collections import defaultdict
@@ -142,6 +143,33 @@ def source_lines(text):
         text = convert_m3u_to_txt(text)
     return [line.strip() for line in text.splitlines() if line.strip()]
 
+def is_cctv_channel(name):
+    """True only for genuine CCTV channel names.
+
+    parse_channels used to accept any standardized name starting with "CCTV",
+    an unbounded prefix match that let unrelated broadcasters in: iptv-org's
+    public index lists an Indian regional channel as "CCTV Kunnamkulam"
+    (tvg-id "CCTVKunnamkulam.in"), which normalizes to CCTVKUNNAMKULAM and
+    was published as though it were a CCTV feed.
+
+    Real CCTV names are one of:
+      * bare "CCTV", or a channel number -- CCTV1..CCTV17, CCTV5+, CCTV4K,
+        CCTV+ (matched as digits with an optional "+"/"K");
+      * CCTV plus a Chinese channel name -- CCTV风云足球, CCTV第1剧场, ...
+
+    English-only CCTV specialty names are deliberately excluded; the ones
+    worth keeping are translated back to their Chinese names inside
+    standardize_channel_name() and so arrive here already matching the
+    second case.
+    """
+    if not name.startswith("CCTV"):
+        return False
+    suffix = name[4:]
+    if re.fullmatch(r"\d{0,2}[+K]?", suffix):
+        return True
+    return any("\u4e00" <= char <= "\u9fff" for char in suffix)
+
+
 def parse_channels(texts, satellite_channels=SATELLITE_CHANNELS,
                    local_channels=SELECTED_LOCAL_CHANNELS, chc_channels=CHC_CHANNELS):
     channels, seen = defaultdict(list), defaultdict(set)
@@ -151,7 +179,7 @@ def parse_channels(texts, satellite_channels=SATELLITE_CHANNELS,
                 continue
             raw_name, url = (part.strip() for part in line.split(",", 1))
             name, url = standardize_channel_name(raw_name), url.split("$", 1)[0].strip()
-            if (name.startswith("CCTV") or name in HKTW_CHANNELS or name in ENGLISH_CHANNELS or
+            if (is_cctv_channel(name) or name in HKTW_CHANNELS or name in ENGLISH_CHANNELS or
                     name in satellite_channels or name in local_channels or
                     name in chc_channels) and url and url not in seen[name]:
                 seen[name].add(url); channels[name].append(url)
@@ -240,7 +268,7 @@ def render_outputs(channels, timestamp=None):
     def key(name):
         suffix = name[4:]
         return (int(suffix) if suffix.isdigit() else (6 if suffix == "5+" else 10000), name)
-    cctv = sorted((name for name in channels if name.startswith("CCTV")), key=key)
+    cctv = sorted((name for name in channels if is_cctv_channel(name)), key=key)
     hktw = sorted((name for name in channels if name in HKTW_CHANNELS), key=key)
     satellite = sorted(name for name in channels if name in SATELLITE_CHANNELS)
     shandong = sorted(name for name in channels if name in SHANDONG_CHANNELS)

@@ -211,7 +211,12 @@ def standardize_channel_name(name):
     name = name.replace("cctv", "CCTV")
     name = name.replace("中央", "CCTV")
     name = name.replace("央视", "CCTV")
-    name = name.replace("第2", "2")
+    # "第N套" is a way of writing CCTV channel N, so the ordinal marker is
+    # dropped there -- but only there. A blanket replace("第2", "2") also hit
+    # "CCTV第2剧场", yielding CCTV2剧场 while "CCTV第二剧场" became CCTV第2剧场,
+    # i.e. one channel under two keys. Scope the rewrite to 套 and leave
+    # 剧场 and friends alone.
+    name = re.sub(r"第(\d+)套", r"\1", name)
     name = name.replace("劇場", "剧场")
     name = name.replace("BACKUP", "")
     name = name.replace("50FPS", "")
@@ -281,6 +286,10 @@ def standardize_channel_name(name):
     name = name.replace("八", "8")
     name = name.replace("九", "9")
     name = name.replace("十", "10")
+
+    # "CCTV第二套" loses 套 before Chinese numerals become digits, so it
+    # reaches this point as "CCTV第2" rather than "CCTV2".
+    name = re.sub(r"^CCTV第(\d+)$", r"CCTV\1", name)
 
     name = name.replace("CCTV1综合", "CCTV1")
     name = name.replace("CCTV1綜合", "CCTV1")
