@@ -406,6 +406,12 @@ def standardize_channel_name(name):
     if not name.startswith("CCTV"):
         name = name.replace("4K", "")
 
+    # A standard-definition marker is not part of the channel identity, and a
+    # trailing "SD" otherwise splits one channel across two keys
+    # (CCTV世界地理SD vs CCTV世界地理), just as an unstripped "HD" would.
+    # Anchored to the end so it cannot eat letters out of unrelated names.
+    name = re.sub(r"SD$", "", name)
+
     l = len(name)
     if l%2 == 0 and name[0:l//2] == name[l//2:]:
         name = name[0:l//2]
