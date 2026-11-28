@@ -13,7 +13,7 @@ select,button,input{font:inherit;padding:8px}input.review-note{flex:1;min-width:
  let saved = {};
  const state = document.getElementById('save-state');
  try { saved = JSON.parse(localStorage.getItem(storageKey) || '{}'); } catch (_) { state.textContent = '浏览器无法读取本地记录，请及时导出。'; }
- const choices = [['','待确认'],['correct','频道正确／正常广告'],['off_air','频道正确／停播测试卡，可发布'],['wrong_channel','错台／冒充频道的广告，剔除'],['mixed_content','同一 URL 内容会切换，暂时隔离'],['signal_lost','信号失效，暂时隔离'],['audio_only','只有声音无画面，剔除'],['uncertain','仍不确定，请复检']];
+ const choices = [['','待确认'],['correct','频道正确／正常广告'],['off_air','频道正确／停播测试卡，可发布'],['mixed_content','同一 URL 内容会切换，暂时隔离'],['signal_lost','信号失效，暂时隔离'],['audio_only','只有声音无画面，剔除'],['uncertain','仍不确定，请复检']];
  const cards = [...document.querySelectorAll('section.card')];
  const entries = cards.map(card => {
    const channel = card.querySelector('h2').textContent;

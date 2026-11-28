@@ -13,7 +13,6 @@ from pathlib import Path
 
 
 VERDICT_TO_DECISION = {
-    "wrong_channel": "reject",
     "mixed_content": "reject",
     "audio_only": "reject",
     "signal_lost": "quarantine",
@@ -21,7 +20,6 @@ VERDICT_TO_DECISION = {
 }
 
 DEFAULT_REASONS = {
-    "wrong_channel": "人工 HTML 审核：错台／冒充频道的广告",
     "mixed_content": "人工 HTML 审核：多次取样发现内容会切换；不可靠源",
     "audio_only": "人工 HTML 审核：只有声音、没有视频画面",
     "signal_lost": "人工 HTML 审核：信号失效，暂时隔离",
