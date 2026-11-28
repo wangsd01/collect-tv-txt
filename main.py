@@ -51,6 +51,21 @@ SOURCE_URLS = [
     "https://raw.githubusercontent.com/s14685/tv/main/iptvhk.txt",
     # 英语频道清单（iptv-org 官方聚合，含 CNN/BBC/ABC/CBS/NBC/FOX/HBO/探索/国家地理等免费公开源）
     "https://iptv-org.github.io/iptv/index.m3u",
+    # iptv-org 原始分国家源：streams/ 目录是仓库原始数据（每频道多条备用地址），
+    # 而 index.m3u / countries/ / languages/ 是过滤后的发布集（每频道约一条）。
+    # 因此 streams/*.m3u 相对 index.m3u 是增量，发布集文件则是其子集。
+    # streams/us.m3u 为 CNN/ESPN/ABC/FOXNEWS/Bloomberg/Golf Channel 提供额外备用地址。
+    "https://raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/us.m3u",
+    # TVBox 聚合源（2026-11 核验：与 iptv-org 聚合源零重叠）
+    "https://raw.githubusercontent.com/cony8888/tvbox-ipv4-live/main/live-ipv4.m3u",
+    "https://cdn.jsdelivr.net/gh/Lightconer/TVBox-Sources@main/output/live.m3u",
+    # 以下源经 2026-11 核验后排除，勿重复添加（统计口径为通过 parse_channels 后的新增条目）：
+    #   iptv-org .../streams/en.m3u          -> HTTP 404；streams/ 按国家码命名，无语言码
+    #   iptv-org .../languages/eng.m3u       -> 属发布集，相对 index.m3u 新增 0
+    #   iptv-org .../countries/cn.m3u        -> 属发布集，相对现有源新增 0
+    #   iptv-org .../streams/{uk,ca,au}.m3u  -> 新增仅 1 / 0 / 2 条，不值得额外抓取
+    #   YueChan/Live/main/IPTV.m3u           -> 96 条全为 rtp://239.x.x.x 组播地址，公网不可达，
+    #                                            只会在 ffmpeg 探测阶段超时失败
 ]
 
 HKTW_CHANNELS = {"凤凰香港", "凤凰香港台", "凤凰中文", "凤凰资讯", "凤凰资讯台", "翡翠台", "TVB翡翠台", "无线新闻台", "TVB新闻", "TVB News"}
@@ -75,6 +90,13 @@ ENGLISH_CHANNELS = {
     "AMC", "FX",
     "FS1", "FS2", "FOXSPORTS1", "FOXSPORTS2",
     "ESPN", "ESPNU", "ESPNEWS",
+    # US sports networks confirmed present as free-to-air feeds in the
+    # iptv-org aggregate source (tvg-id suffixed ".us"). "MLB" is that
+    # source's literal display name for the MLB Network feed, not a typo.
+    "NFLNETWORK", "NBATV", "NHLNETWORK", "MLB",
+    "GOLFCHANNEL", "TENNISCHANNEL", "PGATOUR",
+    "ACCNETWORK", "BIGTENNETWORK", "SECNETWORK",
+    "CBSSPORTSHQ", "CBSSPORTSGOLAZONETWORK",
 }
 
 SATELLITE_CHANNELS = {
