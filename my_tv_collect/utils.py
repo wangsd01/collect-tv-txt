@@ -388,7 +388,9 @@ def standardize_channel_name(name):
     name = name.replace("CCTVSTORMFOOTBALL", "CCTV风云足球")
     name = name.replace("CCTVSTORMMUSIC", "CCTV风云音乐")
     name = name.replace("CCTVSTORMTHEATER", "CCTV风云剧场")
-    name = name.replace("CCTVTHEFIRSTTHEATER", "CCTV第一剧场")
+    # Emit the digit form directly: the 一 -> 1 rewrite ran further up, so
+    # "CCTV第一剧场" here would survive as a second key for CCTV第1剧场.
+    name = name.replace("CCTVTHEFIRSTTHEATER", "CCTV第1剧场")
     name = name.replace("CCTVWEAPON&TECHNOLOGY", "CCTV兵器科技")
     name = name.replace("CCTVWOMEN'SFASHION", "CCTV女性时尚")
     name = name.replace("CCTVWORLDGEOGRAPHY", "CCTV世界地理")
@@ -403,6 +405,30 @@ def standardize_channel_name(name):
     name = name.replace("CHC电影B", "CHC电影")
     if name in ("CHC电影", "CHC影院"):
         name = "CHC影迷电影"
+    # Variant, truncated and sub-brand spellings of CCTV specialty channels.
+    # Each of these arrived as its own channel key alongside the canonical one,
+    # splitting a single channel's streams across two entries. Equality checks
+    # (not replace) where the variant is a prefix of the canonical name, so
+    # CCTV文化精品 is not rewritten to CCTV文化精品精品.
+    name = name.replace("CCTV卫生与健康", "CCTV卫生健康")
+    name = name.replace("CCTV新影发现之旅", "CCTV发现之旅")
+    name = name.replace("CCTV新影老故事", "CCTV老故事")
+    name = name.replace("CCTV4K真4K", "CCTV4K")
+    # "超高清" loses only 高清 to the strip above, leaving a stray 超.
+    name = name.replace("CCTV8K超", "CCTV8K")
+    if name in ("CCTV文化", "CCTV精品"):
+        name = "CCTV文化精品"
+    if name == "CCTV兵器":
+        name = "CCTV兵器科技"
+    if name in ("CCTV中文国际", "CCTV中文国际美洲"):
+        name = "CCTV4"
+    if name == "CCTV国防军事":
+        name = "CCTV7"
+    # "CCTV1-4K"/"CCTV5-4K" are 4K simulcasts of a numbered channel, not the
+    # separate CCTV4K channel. The hyphen is stripped above, so they reach here
+    # as CCTV14K/CCTV54K; match digits followed by 4K so plain CCTV4K is left be.
+    name = re.sub(r"^CCTV(\d{1,2})4K$", r"CCTV\1", name)
+
     if not name.startswith("CCTV"):
         name = name.replace("4K", "")
 

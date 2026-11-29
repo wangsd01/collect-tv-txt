@@ -135,3 +135,36 @@ class MainTests(unittest.TestCase):
         _, m3u = main.render_outputs({"CCTV2": ["http://two"], "CCTV1": ["http://one"]})
         self.assertEqual(m3u.splitlines()[0], "#EXTM3U")
         self.assertEqual(m3u.splitlines()[1:], ['#EXTINF:-1 group-title="央视频道",CCTV1', "http://one", '#EXTINF:-1 group-title="央视频道",CCTV2', "http://two"])
+
+
+class CctvChannelPredicateTest(unittest.TestCase):
+    def test_accepts_real_numbered_and_named_channels(self):
+        for name in ("CCTV1", "CCTV17", "CCTV5+", "CCTV4K", "CCTV8K", "CCTV+",
+                     "CCTV第1剧场", "CCTV台球", "CCTV俄语"):
+            self.assertTrue(main.is_cctv_channel(name), name)
+
+    def test_rejects_out_of_range_numbers(self):
+        # Upstream typos in the kimwang1978 sources; real CCTV numbering ends at 17.
+        for name in ("CCTV18", "CCTV22", "CCTV32", "CCTV42", "CCTV52",
+                     "CCTV62", "CCTV72", "CCTV82", "CCTV92", "CCTV99"):
+            self.assertFalse(main.is_cctv_channel(name), name)
+
+    def test_rejects_non_channel_chinese_names(self):
+        # 中央电视塔 webcams become CCTV电视塔* via the 中央 -> CCTV rewrite.
+        for name in ("CCTV电视塔东", "CCTV电视塔南", "CCTVCCTN国际",
+                     "CCTV★移动传媒", "CCTVKUNNAMKULAM", "CCTV", "北京卫视"):
+            self.assertFalse(main.is_cctv_channel(name), name)
+
+    def test_variant_spellings_merge_into_one_channel(self):
+        texts = ["央视文化,http://a\nCCTV-文化精品,http://b\nCCTV兵器,http://c\n"
+                 "CCTV-兵器科技,http://d\nCCTV国防军事,http://e\nCCTV-7,http://f\n"]
+        self.assertEqual(
+            main.parse_cctv_channels(texts),
+            {"CCTV文化精品": ["http://a", "http://b"],
+             "CCTV兵器科技": ["http://c", "http://d"],
+             "CCTV7": ["http://e", "http://f"]},
+        )
+
+    def test_junk_channel_names_are_dropped_from_output(self):
+        texts = ["CCTV22,http://junk\nCCTV电视塔东,http://cam\nCCTV1,http://good\n"]
+        self.assertEqual(main.parse_cctv_channels(texts), {"CCTV1": ["http://good"]})

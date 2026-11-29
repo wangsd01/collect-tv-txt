@@ -27,6 +27,11 @@ from my_tv_collect.stream_check import (
 from my_tv_collect.utils import convert_m3u_to_txt, is_vod_playlist, standardize_channel_name
 
 SOURCE_URLS = [
+    # kimwang1978/collect-txt（2026-11 核验，统计口径为通过 parse_channels 后的新增条目）：
+    #   bbxx365.txt       -> 新增 6773 条 / 21 个新频道，央视付费频道与山东频道的主力增量
+    #   others_output.txt -> 在 bbxx365 之后仍新增 186 条 / 11 个新频道，英语频道增量最强
+    "https://raw.githubusercontent.com/kimwang1978/collect-txt/refs/heads/main/bbxx365.txt",
+    "https://raw.githubusercontent.com/kimwang1978/collect-txt/refs/heads/main/others_output.txt",
     "https://raw.githubusercontent.com/suxuang/myIPTV/refs/heads/main/ipv4.m3u",
     "https://raw.githubusercontent.com/Supprise0901/TVBox_live/main/live.txt",
     "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u",
@@ -67,6 +72,12 @@ SOURCE_URLS = [
     #   iptv-org .../streams/{uk,ca,au}.m3u  -> 新增仅 1 / 0 / 2 条，不值得额外抓取
     #   YueChan/Live/main/IPTV.m3u           -> 96 条全为 rtp://239.x.x.x 组播地址，公网不可达，
     #                                            只会在 ffmpeg 探测阶段超时失败
+    #   kimwang1978 .../work/央视.txt        -> 3808 条全部已含于 bbxx365.txt，边际新增 0
+    #   kimwang1978 .../work/港澳台.txt      -> 171 条全部已含于 bbxx365.txt，边际新增 0
+    #   kimwang1978 .../work/纪录片.txt      -> 全文仅 61 行，边际新增 0（唯一条目已由上游源覆盖）
+    # 新增的两个源同时带入上游的垃圾频道名，已由 is_cctv_channel 拦截，勿加入
+    # CCTV_NAMED_CHANNELS：CCTV22/32/42/52/62/72/82/92（上游笔误，各 1 条死链）、
+    # CCTV电视塔东/南（中央电视塔摄像头）、CCTVCCTN国际、CCTV★移动传媒、裸 CCTV（源自 CC-TV）。
 ]
 
 HKTW_CHANNELS = {"凤凰香港", "凤凰香港台", "凤凰中文", "凤凰资讯", "凤凰资讯台", "翡翠台", "TVB翡翠台", "无线新闻台", "TVB新闻", "TVB News"}
@@ -106,6 +117,26 @@ SATELLITE_CHANNELS = {
 }
 
 CHC_CHANNELS = {"CHC影迷电影", "CHC家庭影院", "CHC动作电影"}
+
+# Real CCTV specialty channels, i.e. the 央视付费/数字频道 and the foreign-language
+# international feeds. Named CCTV channels are matched against this allowlist
+# instead of "CCTV + any Chinese text", which let unrelated streams in: public
+# playlists label the Beijing TV tower webcams 中央电视塔东/南, and
+# standardize_channel_name() rewrites 中央 -> CCTV, so they arrived here as
+# CCTV电视塔东/南 and were published as though they were CCTV channels.
+# Variant spellings (CCTV兵器, CCTV文化, CCTV新影老故事, ...) are folded onto
+# these canonical names inside standardize_channel_name() before they get here.
+CCTV_NAMED_CHANNELS = {
+    "CCTV第1剧场", "CCTV风云剧场", "CCTV怀旧剧场", "CCTV风云音乐", "CCTV风云足球",
+    "CCTV高尔夫网球", "CCTV台球", "CCTV世界地理", "CCTV兵器科技", "CCTV女性时尚",
+    "CCTV文化精品", "CCTV老故事", "CCTV发现之旅", "CCTV卫生健康", "CCTV电视指南",
+    "CCTV中学生", "CCTV梨园", "CCTV新科动漫", "CCTV中视购物",
+    "CCTV俄语", "CCTV法语", "CCTV西班牙语", "CCTV阿拉伯语", "CCTV娱乐",
+}
+
+# Numbered CCTV channels: CCTV1..CCTV17 plus the standalone 5+/4K/8K feeds and
+# the CCTV+ news-agency feed. Bounded deliberately -- see is_cctv_channel().
+CCTV_NUMBERED_SUFFIXES = {str(number) for number in range(1, 18)} | {"5+", "4K", "8K", "+"}
 
 # Keep common current and legacy source names: public playlists are not
 # consistent about including the province/city prefix or the latest callsign.
@@ -152,22 +183,27 @@ def is_cctv_channel(name):
     (tvg-id "CCTVKunnamkulam.in"), which normalizes to CCTVKUNNAMKULAM and
     was published as though it were a CCTV feed.
 
-    Real CCTV names are one of:
-      * bare "CCTV", or a channel number -- CCTV1..CCTV17, CCTV5+, CCTV4K,
-        CCTV+ (matched as digits with an optional "+"/"K");
-      * CCTV plus a Chinese channel name -- CCTV风云足球, CCTV第1剧场, ...
+    Tightening that to "digits, or CCTV + any Chinese text" was still too
+    loose on both halves, and the 2026-11 sources show why:
 
-    English-only CCTV specialty names are deliberately excluded; the ones
-    worth keeping are translated back to their Chinese names inside
-    standardize_channel_name() and so arrive here already matching the
-    second case.
+      * the digit form allowed any one- or two-digit number, so the upstream
+        typos CCTV22/32/42/52/62/72/82/92 (one dead URL each) were published
+        as channels -- real numbered CCTV channels stop at 17. The bound also
+        rejects bare "CCTV", whose only occurrences come from an unrelated
+        broadcaster labelled "CC-TV"; a stream labelled just "CCTV" names no
+        identifiable channel anyway.
+      * "CCTV + Chinese" allowed 中央电视塔东/南 (Beijing TV tower webcams,
+        rewritten to CCTV电视塔东/南 by the 中央 -> CCTV substitution),
+        CCTVCCTN国际 and CCTV★移动传媒.
+
+    So both halves are now explicit: a numbered suffix from
+    CCTV_NUMBERED_SUFFIXES, or a name in CCTV_NAMED_CHANNELS. A genuinely new
+    CCTV channel therefore has to be added to that set on purpose, which is
+    how every other channel group in this file already works.
     """
     if not name.startswith("CCTV"):
         return False
-    suffix = name[4:]
-    if re.fullmatch(r"\d{0,2}[+K]?", suffix):
-        return True
-    return any("\u4e00" <= char <= "\u9fff" for char in suffix)
+    return name[4:] in CCTV_NUMBERED_SUFFIXES or name in CCTV_NAMED_CHANNELS
 
 
 def parse_channels(texts, satellite_channels=SATELLITE_CHANNELS,
