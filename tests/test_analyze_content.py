@@ -80,6 +80,20 @@ class ContentEvidenceTests(unittest.TestCase):
             matches = match_logo_candidates(path, library)
         self.assertEqual(matches[0]["channel"], "CCTV10")
 
+    def test_featureless_corners_do_not_break_the_ratio_test(self):
+        """A flat frame gives corners with no SIFT keypoints at all.
+
+        OpenCV 4 reported that as ``None`` descriptors, OpenCV 5 as an empty
+        ``(0, 128)`` array whose knnMatch rows are empty, so the ratio test must
+        not assume every row holds two neighbours.
+        """
+        library = load_logo_library(PROJECT_ROOT / "config" / "logo_templates.json")
+        self.assertTrue(library)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "flat.jpg"
+            Image.new("RGB", (640, 360), "black").save(path)
+            self.assertEqual(match_logo_candidates(path, library), [])
+
     def test_cctv4_asia_accepts_a_cctv4_logo_candidate(self):
         support, warning = summarize_logo_matches("CCTV4ASIA", [[{"channel": "CCTV4"}]])
         self.assertIn("目标台标候选：CCTV4", support)
