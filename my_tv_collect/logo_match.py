@@ -27,7 +27,7 @@ def load_logo_library(path: Path) -> list[dict]:
         if template is None:
             continue
         keypoints, descriptors = sift.detectAndCompute(template, None)
-        if descriptors is not None and len(keypoints) >= 4:
+        if descriptors is not None and len(descriptors) >= 4 and len(keypoints) >= 4:
             library.append({**entry, "path": str(template_path), "keypoints": keypoints,
                             "descriptors": descriptors})
     return library
@@ -54,13 +54,16 @@ def match_logo_candidates(frame_path: Path, library: list[dict], min_inliers: in
     crops = []
     for corner, crop in corner_images(image).items():
         crop_keypoints, crop_descriptors = sift.detectAndCompute(crop, None)
-        if crop_descriptors is not None:
+        # OpenCV 4 returns None for a featureless crop; OpenCV 5 returns an empty
+        # (0, 128) array.  A ratio test needs two neighbours, so demand two rows.
+        if crop_descriptors is not None and len(crop_descriptors) >= 2:
             crops.append((corner, crop_keypoints, crop_descriptors))
     for reference in library:
         candidates = []
         for corner, crop_keypoints, crop_descriptors in crops:
             pairs = matcher.knnMatch(reference["descriptors"], crop_descriptors, k=2)
-            good = [first for first, second in pairs if first.distance < .72 * second.distance]
+            good = [pair[0] for pair in pairs
+                    if len(pair) == 2 and pair[0].distance < .72 * pair[1].distance]
             if len(good) < 4:
                 continue
             source_points = np.float32([
