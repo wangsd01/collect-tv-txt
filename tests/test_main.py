@@ -1,3 +1,4 @@
+import argparse
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +136,65 @@ class MainTests(unittest.TestCase):
         _, m3u = main.render_outputs({"CCTV2": ["http://two"], "CCTV1": ["http://one"]})
         self.assertEqual(m3u.splitlines()[0], "#EXTM3U")
         self.assertEqual(m3u.splitlines()[1:], ['#EXTINF:-1 group-title="央视频道",CCTV1', "http://one", '#EXTINF:-1 group-title="央视频道",CCTV2', "http://two"])
+
+
+class PreviousPlaylistTests(unittest.TestCase):
+    """The previous playlist is re-probed as a candidate source, never trusted."""
+
+    PREVIOUS = ("更新时间,#genre#\n20260101-00-00-00,url\n\n"
+                "央视频道,#genre#\nCCTV1,http://still-works\nCCTV1,http://now-dead\n")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.txt = Path(directory.name) / "out.txt"
+        self.txt.write_text(self.PREVIOUS, encoding="utf-8")
+
+    def collect(self, source_text, alive, *, ignore_previous=False, max_candidates=30):
+        args = argparse.Namespace(
+            source_timeout=1, source_workers=1, stream_workers=2, decode_seconds=1,
+            connect_grace=1, max_candidates=max_candidates, content_check_seconds=0,
+            max_streams=10, output_txt=self.txt, ignore_previous=ignore_previous,
+        )
+        fetch = (mock.Mock(side_effect=TimeoutError()) if source_text is None
+                 else mock.Mock(return_value=source_text))
+        with mock.patch.object(main, "SOURCE_URLS", ["https://source"]), \
+                mock.patch.object(main, "fetch_source", fetch), \
+                mock.patch.object(main, "load_stream_overrides", return_value={}), \
+                mock.patch.object(main, "validate_stream",
+                                  side_effect=lambda _channel, url, *_: (url, url in alive, 1.0, "OK")):
+            return main.collect(args)
+
+    def test_previously_working_stream_survives_being_dropped_upstream(self):
+        result = self.collect("CCTV2,http://fresh\n", {"http://still-works", "http://fresh"})
+        self.assertEqual(result, {"CCTV1": ["http://still-works"], "CCTV2": ["http://fresh"]})
+
+    def test_previously_published_stream_that_died_is_dropped(self):
+        result = self.collect("CCTV2,http://fresh\n", {"http://fresh"})
+        self.assertEqual(result, {"CCTV2": ["http://fresh"]})
+
+    def test_all_sources_failing_still_publishes_what_the_previous_run_found(self):
+        self.assertEqual(self.collect(None, {"http://still-works"}),
+                         {"CCTV1": ["http://still-works"]})
+
+    def test_all_sources_failing_with_no_usable_previous_playlist_fails(self):
+        self.txt.write_text("old", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            self.collect(None, {"http://still-works"})
+
+    def test_ignore_previous_builds_from_upstream_only(self):
+        result = self.collect("CCTV2,http://fresh\n", {"http://still-works", "http://fresh"},
+                              ignore_previous=True)
+        self.assertEqual(result, {"CCTV2": ["http://fresh"]})
+
+    def test_previous_urls_are_not_truncated_by_max_candidates(self):
+        result = self.collect("CCTV1,http://fresh\n", {"http://still-works"}, max_candidates=1)
+        self.assertEqual(result, {"CCTV1": ["http://still-works"]})
+
+    def test_missing_previous_playlist_is_not_an_error(self):
+        self.txt.unlink()
+        self.assertEqual(self.collect("CCTV2,http://fresh\n", {"http://fresh"}),
+                         {"CCTV2": ["http://fresh"]})
 
 
 class CctvChannelPredicateTest(unittest.TestCase):
