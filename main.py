@@ -3,6 +3,12 @@
 The legacy script performed network work at import time, swallowed every
 download error, and overwrote playlists even when no source succeeded.  The
 implementation below keeps the pipeline bounded and publishes atomically.
+
+Each run also feeds the previously published playlist back in as a candidate
+source and re-probes it, so a stream that still works keeps being published
+after the upstream source that advertised it drops it -- see
+read_previous_playlist().  Publishing therefore no longer requires a successful
+download, but it still requires a stream that passed validation in this run.
 """
 from __future__ import annotations
 
@@ -163,6 +169,32 @@ def load_stream_overrides(path=OVERRIDES_PATH):
         return {}
     entries = json.loads(path.read_text(encoding="utf-8"))
     return {(entry["channel"], entry["url"]): entry for entry in entries}
+
+def read_previous_playlist(path):
+    """Return the last published playlist text, or "" when it is unavailable.
+
+    The published .txt uses the same "name,url" layout as the upstream .txt
+    sources, so it can be fed straight back through parse_channels(). Nothing
+    from it is trusted: every carried-over URL is re-probed by stable_channels()
+    exactly like a freshly fetched one, so a stream that has since died is
+    dropped as usual. What this buys is independence from the upstream sources
+    -- a stream that still works keeps being published even after the source
+    that first advertised it drops it or goes offline.
+    """
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def previous_stream_pairs(previous_text):
+    """(channel, url) pairs published by the previous run."""
+    if not previous_text.strip():
+        return set()
+    return {(name, url)
+            for name, urls in parse_channels([previous_text]).items()
+            for url in urls}
+
 
 def fetch_source(url, timeout):
     req = urllib.request.Request(url, headers={"User-Agent": "collect-tv-txt/1.0"})
@@ -338,6 +370,11 @@ def atomic_write(path, content):
         raise
 
 def collect(args):
+    previous_text = "" if args.ignore_previous else read_previous_playlist(args.output_txt)
+    previous_pairs = previous_stream_pairs(previous_text)
+    if previous_pairs:
+        print(f"re-checking {len(previous_pairs)} streams from the previous playlist")
+
     texts = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.source_workers, len(SOURCE_URLS))) as pool:
         futures = {pool.submit(fetch_source, url, args.source_timeout): url for url in SOURCE_URLS}
@@ -348,13 +385,26 @@ def collect(args):
                 if text.strip(): texts.append(text); print(f"fetched {url}")
                 else: print(f"ignored empty source: {url}")
             except Exception as exc: print(f"source failed: {url}: {exc}")
-    if not texts: raise RuntimeError("all source downloads failed; existing output was preserved")
-    channels = parse_channels(texts)
+    if not texts:
+        # A re-probed carry-over playlist is still a validated result, so it is
+        # enough to publish from on its own; only a run with no material at all
+        # fails and leaves the previous output in place.
+        if not previous_pairs:
+            raise RuntimeError("all source downloads failed; existing output was preserved")
+        print("all source downloads failed; publishing whatever still works in the previous playlist")
+
+    # The previous playlist is parsed first so its URLs keep their place inside
+    # the per-channel --max-candidates window instead of being truncated away by
+    # whichever upstream source happened to be fetched first.
+    channels = parse_channels([previous_text, *texts] if previous_text.strip() else texts)
     if not channels: raise RuntimeError("sources contained no selected streams; existing output was preserved")
     result = stable_channels(channels, args.max_candidates, args.max_streams, args.stream_workers,
                              args.decode_seconds, args.connect_grace,
                              args.content_check_seconds, load_stream_overrides())
     if not result: raise RuntimeError("no stable selected streams found; existing output was preserved")
+    if previous_pairs:
+        kept = sum(1 for name, urls in result.items() for url in urls if (name, url) in previous_pairs)
+        print(f"carried over {kept}/{len(previous_pairs)} streams from the previous playlist")
     return result
 
 def main(argv=None):
@@ -365,7 +415,11 @@ def main(argv=None):
     parser.add_argument("--content-check-seconds", type=float, default=8,
                         help="seconds sampled for black/frozen-picture detection; 0 disables it")
     parser.add_argument("--max-streams", type=int, default=10); parser.add_argument("--output-txt", type=Path, default=Path("merged_output.txt"))
-    parser.add_argument("--output-m3u", type=Path, default=Path("merged_output.m3u")); args = parser.parse_args(argv)
+    parser.add_argument("--output-m3u", type=Path, default=Path("merged_output.m3u"))
+    parser.add_argument("--ignore-previous", action="store_true",
+                        help="do not re-check the previously published --output-txt; "
+                             "build the playlist from the upstream sources only")
+    args = parser.parse_args(argv)
     try:
         channels = collect(args); txt, m3u = render_outputs(channels)
         atomic_write(args.output_txt, txt)
