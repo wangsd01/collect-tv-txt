@@ -45,6 +45,7 @@ SOURCE_URLS = [
     "https://raw.githubusercontent.com/suxuang/myIPTV/refs/heads/main/ipv4.m3u",
     "https://raw.githubusercontent.com/Supprise0901/TVBox_live/main/live.txt",
     "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u",
+    "https://guovin.github.io/iptv-api/ipv4.m3u",
     "https://raw.githubusercontent.com/ssili126/tv/main/itvlist.txt",
     "https://m3u.ibert.me/txt/fmml_ipv6.txt",
     "https://m3u.ibert.me/txt/ycl_iptv.txt",
