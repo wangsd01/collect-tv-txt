@@ -6,6 +6,17 @@ from unittest import mock
 
 import main
 
+# Probe results standing in for ordinary feeds, so a test only has to spell out
+# the resolution when that is what it is about.
+HD = main.StreamInfo(has_video=True, has_audio=True, width=1920, height=1080, fps=25.0)
+SD = main.StreamInfo(has_video=True, has_audio=True, width=640, height=480, fps=25.0)
+AUDIO_ONLY = main.StreamInfo(has_video=False, has_audio=True, error="NO_VIDEO_TRACK")
+
+
+def verdict(result):
+    """A StreamResult's decision, without the probe details."""
+    return result.url, result.valid, result.speed, result.reason
+
 
 class MainTests(unittest.TestCase):
     def test_parse_txt_and_m3u_deduplicates_and_filters(self):
@@ -57,21 +68,59 @@ class MainTests(unittest.TestCase):
         self.assertIn('group-title="济南频道",济南影视', m3u)
 
     def test_stability_filter_keeps_only_valid(self):
-        values = {"good": ("good", True, 2.0, "OK"), "bad": ("bad", False, 0.0, "TIMEOUT")}
+        values = {"good": main.StreamResult("good", True, 2.0, "OK", HD),
+                  "bad": main.StreamResult("bad", False, 0.0, "TIMEOUT")}
         with mock.patch.object(main, "validate_stream", side_effect=lambda _channel, url, *_: values[url]):
             self.assertEqual(main.stable_channels({"CCTV1": ["bad", "good"]}, workers=2, overrides={}), {"CCTV1": ["good"]})
 
+    def test_higher_resolution_outranks_a_faster_lower_resolution_stream(self):
+        """--sort-by resolution,speed: the 1080p feed wins despite being slower."""
+        values = {
+            "sd": main.StreamResult("sd", True, 9.0, "OK", SD),
+            "hd": main.StreamResult("hd", True, 1.1, "OK", HD),
+        }
+        with mock.patch.object(main, "validate_stream", side_effect=lambda _channel, url, *_: values[url]):
+            self.assertEqual(
+                main.stable_channels({"CCTV1": ["sd", "hd"]}, workers=2, overrides={}),
+                {"CCTV1": ["hd", "sd"]},
+            )
+
+    def test_sort_by_speed_alone_ignores_resolution(self):
+        values = {
+            "sd": main.StreamResult("sd", True, 9.0, "OK", SD),
+            "hd": main.StreamResult("hd", True, 1.1, "OK", HD),
+        }
+        with mock.patch.object(main, "validate_stream", side_effect=lambda _channel, url, *_: values[url]):
+            self.assertEqual(
+                main.stable_channels({"CCTV1": ["sd", "hd"]}, workers=2, overrides={},
+                                     sort_by=("speed",)),
+                {"CCTV1": ["sd", "hd"]},
+            )
+
+    def test_streams_in_one_resolution_rung_are_ordered_by_speed(self):
+        """1920x1088 and 1920x1080 share a rung, so speed decides between them."""
+        odd = main.StreamInfo(has_video=True, width=1920, height=1088, fps=25.0)
+        values = {
+            "slow": main.StreamResult("slow", True, 1.1, "OK", odd),
+            "fast": main.StreamResult("fast", True, 4.0, "OK", HD),
+        }
+        with mock.patch.object(main, "validate_stream", side_effect=lambda _channel, url, *_: values[url]):
+            self.assertEqual(
+                main.stable_channels({"CCTV1": ["slow", "fast"]}, workers=2, overrides={}),
+                {"CCTV1": ["fast", "slow"]},
+            )
+
     def test_validate_stream_rejects_bad_content(self):
-        with mock.patch.object(main, "check_stream_tracks", return_value=(True, True, "OK")), \
+        with mock.patch.object(main, "probe_stream_info", return_value=HD), \
                 mock.patch.object(main, "check_stream_quality", return_value=(False, 1.5, "OK")), \
                 mock.patch.object(main, "check_stream_content", return_value=(False, "FROZEN_VIDEO")):
             self.assertEqual(
-                main.validate_stream("CCTV1", "http://example", 3, 3, 8),
+                verdict(main.validate_stream("CCTV1", "http://example", 3, 3, 8)),
                 ("http://example", False, 1.5, "FROZEN_VIDEO"),
             )
 
     def test_zero_content_duration_disables_picture_filter(self):
-        with mock.patch.object(main, "check_stream_tracks", return_value=(True, True, "OK")), \
+        with mock.patch.object(main, "probe_stream_info", return_value=HD), \
                 mock.patch.object(main, "check_stream_quality", return_value=(False, 1.5, "OK")), \
                 mock.patch.object(main, "check_stream_content", return_value=(True, "OK")) as content:
             self.assertEqual(main.validate_stream("CCTV1", "http://example", 3, 3, 0)[1], True)
@@ -79,11 +128,11 @@ class MainTests(unittest.TestCase):
 
     def test_verified_off_air_stream_is_allowed_when_a_frame_decodes(self):
         overrides = {("CCTV10", "http://off-air"): {"decision": "allow_if_frame"}}
-        with mock.patch.object(main, "check_stream_tracks", return_value=(True, True, "OK")), \
+        with mock.patch.object(main, "probe_stream_info", return_value=HD), \
                 mock.patch.object(main, "check_stream_quality", return_value=(True, 0.0, "DECODE_ERROR")), \
                 mock.patch.object(main, "check_stream_frame", return_value=(True, "OK")):
             self.assertEqual(
-                main.validate_stream("CCTV10", "http://off-air", 3, 3, 8, overrides),
+                verdict(main.validate_stream("CCTV10", "http://off-air", 3, 3, 8, overrides)),
                 ("http://off-air", True, 0.0, "MANUAL_ALLOW"),
             )
 
@@ -96,27 +145,64 @@ class MainTests(unittest.TestCase):
             quality.assert_not_called()
 
     def test_audio_only_stream_is_rejected_before_decode(self):
-        with mock.patch.object(main, "check_stream_tracks", return_value=(False, True, "NO_VIDEO_TRACK")), \
+        with mock.patch.object(main, "probe_stream_info", return_value=AUDIO_ONLY), \
                 mock.patch.object(main, "check_stream_quality") as quality:
             self.assertEqual(
-                main.validate_stream("山东生活", "http://audio-only", 3, 3, 8),
+                verdict(main.validate_stream("山东生活", "http://audio-only", 3, 3, 8)),
                 ("http://audio-only", False, 0.0, "NO_VIDEO_TRACK"),
             )
             quality.assert_not_called()
 
+    def test_stream_below_min_resolution_is_rejected_before_decode(self):
+        with mock.patch.object(main, "probe_stream_info", return_value=SD), \
+                mock.patch.object(main, "check_stream_quality") as quality:
+            result = main.validate_stream("CCTV1", "http://sd", 3, 3, 8,
+                                          min_pixels=main.parse_resolution("1280x720"))
+            self.assertEqual((result.valid, result.reason), (False, "LOW_RESOLUTION_640x480"))
+            quality.assert_not_called()
+
+    def test_four_by_three_hd_passes_a_720p_floor(self):
+        """The floor compares frame area, so a 1440x1080 feed is not dropped."""
+        hd_4x3 = main.StreamInfo(has_video=True, width=1440, height=1080, fps=25.0)
+        with mock.patch.object(main, "probe_stream_info", return_value=hd_4x3), \
+                mock.patch.object(main, "check_stream_quality", return_value=(False, 1.5, "OK")), \
+                mock.patch.object(main, "check_stream_content", return_value=(True, "OK")):
+            self.assertTrue(main.validate_stream(
+                "CCTV1", "http://hd43", 3, 3, 8,
+                min_pixels=main.parse_resolution("1280x720")).valid)
+
+    def test_stream_above_max_resolution_is_rejected(self):
+        uhd = main.StreamInfo(has_video=True, width=3840, height=2160, fps=25.0)
+        with mock.patch.object(main, "probe_stream_info", return_value=uhd), \
+                mock.patch.object(main, "check_stream_quality") as quality:
+            result = main.validate_stream("CCTV1", "http://uhd", 3, 3, 8,
+                                          max_pixels=main.parse_resolution("1920x1080"))
+            self.assertEqual((result.valid, result.reason), (False, "HIGH_RESOLUTION_3840x2160"))
+            quality.assert_not_called()
+
+    def test_unknown_resolution_is_never_dropped_by_the_filter(self):
+        """ffprobe sometimes reports a video track with no frame size."""
+        sizeless = main.StreamInfo(has_video=True, has_audio=True)
+        with mock.patch.object(main, "probe_stream_info", return_value=sizeless), \
+                mock.patch.object(main, "check_stream_quality", return_value=(False, 1.5, "OK")), \
+                mock.patch.object(main, "check_stream_content", return_value=(True, "OK")):
+            self.assertTrue(main.validate_stream(
+                "CCTV1", "http://sizeless", 3, 3, 8,
+                min_pixels=main.parse_resolution("1280x720")).valid)
+
     def test_vod_playlist_is_rejected_before_decode(self):
         with mock.patch.object(main, "is_vod_playlist", return_value=True), \
-                mock.patch.object(main, "check_stream_tracks") as tracks:
+                mock.patch.object(main, "probe_stream_info") as probe:
             self.assertEqual(
-                main.validate_stream("东方卫视", "http://recorded.m3u8", 3, 3, 8),
+                verdict(main.validate_stream("东方卫视", "http://recorded.m3u8", 3, 3, 8)),
                 ("http://recorded.m3u8", False, 0.0, "VOD_PLAYLIST"),
             )
-            tracks.assert_not_called()
+            probe.assert_not_called()
 
     def test_manual_override_bypasses_vod_rejection(self):
         overrides = {("CCTV10", "http://slate.m3u8"): {"decision": "allow_if_frame"}}
         with mock.patch.object(main, "is_vod_playlist", return_value=True) as vod, \
-                mock.patch.object(main, "check_stream_tracks", return_value=(True, True, "OK")), \
+                mock.patch.object(main, "probe_stream_info", return_value=HD), \
                 mock.patch.object(main, "check_stream_quality", return_value=(True, 0.0, "DECODE_ERROR")), \
                 mock.patch.object(main, "check_stream_frame", return_value=(True, "OK")):
             self.assertEqual(
@@ -155,6 +241,7 @@ class PreviousPlaylistTests(unittest.TestCase):
             source_timeout=1, source_workers=1, stream_workers=2, decode_seconds=1,
             connect_grace=1, max_candidates=max_candidates, content_check_seconds=0,
             max_streams=10, output_txt=self.txt, ignore_previous=ignore_previous,
+            min_pixels=0, max_pixels=0, sort_by=main.DEFAULT_SORT_BY,
         )
         fetch = (mock.Mock(side_effect=TimeoutError()) if source_text is None
                  else mock.Mock(return_value=source_text))
@@ -162,7 +249,8 @@ class PreviousPlaylistTests(unittest.TestCase):
                 mock.patch.object(main, "fetch_source", fetch), \
                 mock.patch.object(main, "load_stream_overrides", return_value={}), \
                 mock.patch.object(main, "validate_stream",
-                                  side_effect=lambda _channel, url, *_: (url, url in alive, 1.0, "OK")):
+                                  side_effect=lambda _channel, url, *_: main.StreamResult(
+                                      url, url in alive, 1.0, "OK", HD)):
             return main.collect(args)
 
     def test_previously_working_stream_survives_being_dropped_upstream(self):
