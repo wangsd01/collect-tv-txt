@@ -22,13 +22,17 @@ import urllib.request
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from my_tv_collect.stream_check import (
+    HIGH_RESOLUTION,
+    LOW_RESOLUTION,
     OK,
+    StreamInfo,
     check_stream_content,
     check_stream_frame,
     check_stream_quality,
-    check_stream_tracks,
+    probe_stream_info,
 )
 from my_tv_collect.utils import convert_m3u_to_txt, is_vod_playlist, standardize_channel_name
 
@@ -41,6 +45,7 @@ SOURCE_URLS = [
     "https://raw.githubusercontent.com/suxuang/myIPTV/refs/heads/main/ipv4.m3u",
     "https://raw.githubusercontent.com/Supprise0901/TVBox_live/main/live.txt",
     "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u",
+    "https://guovin.github.io/iptv-api/ipv4.m3u",
     "https://raw.githubusercontent.com/ssili126/tv/main/itvlist.txt",
     "https://m3u.ibert.me/txt/fmml_ipv6.txt",
     "https://m3u.ibert.me/txt/ycl_iptv.txt",
@@ -164,6 +169,52 @@ JINAN_CHANNELS = {
 SELECTED_LOCAL_CHANNELS = SHANDONG_CHANNELS | JINAN_CHANNELS
 OVERRIDES_PATH = Path(__file__).with_name("config") / "stream_overrides.json"
 
+# Ranking keys accepted by --sort-by, highest first.  "resolution" ranks by the
+# frame-height rung from StreamInfo.tier, "speed" by the realtime decode ratio
+# from check_stream_quality().
+SORT_KEYS = ("resolution", "speed")
+DEFAULT_SORT_BY = ("resolution", "speed")
+
+
+class StreamResult(NamedTuple):
+    """One candidate's verdict, plus whatever the probe learned about it."""
+
+    url: str
+    valid: bool
+    speed: float = 0.0
+    reason: str = OK
+    info: StreamInfo = StreamInfo()
+
+
+def parse_resolution(value):
+    """Parse a "WIDTHxHEIGHT" limit into a pixel count; 0 means no limit.
+
+    Limits are compared by frame area rather than by width and height
+    separately, so a 4:3 HD feed (1440x1080) is not rejected by a 1280x720
+    floor just because it is narrower than the floor's width.
+    """
+    text = str(value).strip().lower()
+    if text in {"", "0", "none"}:
+        return 0
+    match = re.fullmatch(r"(\d+)\s*x\s*(\d+)", text)
+    if not match:
+        raise ValueError(f"resolution must look like 1280x720, got {value!r}")
+    return int(match.group(1)) * int(match.group(2))
+
+
+def parse_sort_by(value):
+    """Parse the --sort-by list into a tuple of ranking keys."""
+    keys = tuple(part.strip().lower() for part in str(value).split(",") if part.strip())
+    if not keys:
+        raise ValueError("--sort-by needs at least one key")
+    unknown = [key for key in keys if key not in SORT_KEYS]
+    if unknown:
+        raise ValueError(f"unknown --sort-by key(s) {', '.join(unknown)}; "
+                         f"choose from {', '.join(SORT_KEYS)}")
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"--sort-by lists a key twice: {value!r}")
+    return keys
+
 
 def load_stream_overrides(path=OVERRIDES_PATH):
     if not path.exists():
@@ -278,57 +329,101 @@ def parse_cctv_channels(texts):
     return parse_channels(texts, satellite_channels=set(), local_channels=set(), chc_channels=set())
 
 def validate_stream(channel, url, decode_seconds, connect_grace,
-                    content_check_seconds=8, overrides=None):
+                    content_check_seconds=8, overrides=None,
+                    min_pixels=0, max_pixels=0):
     override = (overrides or {}).get((channel, url), {})
     decision = override.get("decision")
     if decision in {"reject", "quarantine"}:
-        return url, False, 0.0, f"MANUAL_{decision.upper()}"
+        return StreamResult(url, False, 0.0, f"MANUAL_{decision.upper()}")
 
     if decision is None and is_vod_playlist(url):
-        return url, False, 0.0, "VOD_PLAYLIST"
+        return StreamResult(url, False, 0.0, "VOD_PLAYLIST")
 
-    has_video, _has_audio, track_error = check_stream_tracks(
-        url, connect_grace=connect_grace,
-    )
-    if not has_video:
-        return url, False, 0.0, track_error
+    info = probe_stream_info(url, connect_grace=connect_grace)
+    if not info.has_video:
+        return StreamResult(url, False, 0.0, info.error, info)
+
+    # Frame size filters only when a limit was asked for AND ffprobe actually
+    # reported a size: a stream whose headers omit the frame size is still
+    # playable, so an unknown resolution is never grounds on its own to drop
+    # one.  Both limits default to off -- see the --min-resolution help.
+    if info.pixels:
+        if min_pixels and info.pixels < min_pixels:
+            return StreamResult(url, False, 0.0, f"{LOW_RESOLUTION}_{info.resolution}", info)
+        if max_pixels and info.pixels > max_pixels:
+            return StreamResult(url, False, 0.0, f"{HIGH_RESOLUTION}_{info.resolution}", info)
 
     choppy, speed, error = check_stream_quality(url, decode_seconds=decode_seconds,
                                                   connect_grace=connect_grace, retries=0)
     if choppy or error != OK:
         if decision == "allow_if_frame":
             has_frame, frame_error = check_stream_frame(url, connect_grace=connect_grace)
-            return url, has_frame, speed, "MANUAL_ALLOW" if has_frame else frame_error
-        return url, False, speed, error
+            return StreamResult(url, has_frame, speed,
+                                "MANUAL_ALLOW" if has_frame else frame_error, info)
+        return StreamResult(url, False, speed, error, info)
     if decision == "allow_if_frame":
-        return url, True, speed, "MANUAL_ALLOW"
+        return StreamResult(url, True, speed, "MANUAL_ALLOW", info)
     acceptable, content_error = check_stream_content(
         url, sample_seconds=content_check_seconds, connect_grace=connect_grace,
     )
-    return url, acceptable, speed, content_error
+    return StreamResult(url, acceptable, speed, content_error, info)
+
+
+def ranking_key(sort_by=DEFAULT_SORT_BY):
+    """Build a StreamResult sort key for `sorted(..., reverse=True)`."""
+    def key(result):
+        ranks = {"resolution": result.info.tier, "speed": result.speed}
+        # The URL is a last, arbitrary-but-stable tiebreak, so two equally good
+        # streams keep a deterministic order between runs.
+        return tuple(ranks[name] for name in sort_by) + (result.url,)
+    return key
+
+
+def report_resolutions(results_by_channel):
+    """Print how many validated streams landed in each frame-height rung.
+
+    The resolution filters ship disabled because a 1280x720 floor would
+    silently drop the 720x576 and 1024x576 feeds that many 地方台 still use.
+    This histogram is the data a threshold should be picked from.
+    """
+    tiers = defaultdict(int)
+    for results in results_by_channel.values():
+        for result in results:
+            tiers[result.info.tier] += 1
+    if not tiers:
+        return
+    summary = ", ".join(
+        f"{tier}p: {count}" if tier else f"unknown: {count}"
+        for tier, count in sorted(tiers.items(), reverse=True)
+    )
+    print(f"resolution of validated streams -- {summary}")
 
 def stable_channels(channels, max_candidates=30, max_streams=10, workers=24,
                     decode_seconds=3, connect_grace=3, content_check_seconds=8,
-                    overrides=None):
+                    overrides=None, min_pixels=0, max_pixels=0,
+                    sort_by=DEFAULT_SORT_BY):
     overrides = load_stream_overrides() if overrides is None else overrides
     candidates = [(name, url) for name, urls in channels.items()
                   for url in urls[:max_candidates]]
     stable = defaultdict(list)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(candidates)) or 1) as pool:
         futures = {pool.submit(validate_stream, name, url, decode_seconds, connect_grace,
-                               content_check_seconds, overrides): name
+                               content_check_seconds, overrides,
+                               min_pixels, max_pixels): name
                    for name, url in candidates}
         for future in concurrent.futures.as_completed(futures):
             try:
-                url, valid, speed, reason = future.result()
+                result = future.result()
             except Exception as exc:
                 print(f"stream check failed: {exc}"); continue
-            if valid:
-                stable[futures[future]].append((speed, url))
+            if result.valid:
+                stable[futures[future]].append(result)
             else:
-                print(f"quarantined {futures[future]} {url}: {reason}")
-    return {name: [url for _, url in sorted(items, reverse=True)[:max_streams]]
-            for name, items in stable.items() if items}
+                print(f"quarantined {futures[future]} {result.url}: {result.reason}")
+    report_resolutions(stable)
+    key = ranking_key(sort_by)
+    return {name: [result.url for result in sorted(results, key=key, reverse=True)[:max_streams]]
+            for name, results in stable.items() if results}
 
 def render_outputs(channels, timestamp=None):
     timestamp = timestamp or datetime.now()
@@ -401,7 +496,8 @@ def collect(args):
     if not channels: raise RuntimeError("sources contained no selected streams; existing output was preserved")
     result = stable_channels(channels, args.max_candidates, args.max_streams, args.stream_workers,
                              args.decode_seconds, args.connect_grace,
-                             args.content_check_seconds, load_stream_overrides())
+                             args.content_check_seconds, load_stream_overrides(),
+                             args.min_pixels, args.max_pixels, args.sort_by)
     if not result: raise RuntimeError("no stable selected streams found; existing output was preserved")
     if previous_pairs:
         kept = sum(1 for name, urls in result.items() for url in urls if (name, url) in previous_pairs)
@@ -420,7 +516,27 @@ def main(argv=None):
     parser.add_argument("--ignore-previous", action="store_true",
                         help="do not re-check the previously published --output-txt; "
                              "build the playlist from the upstream sources only")
+    parser.add_argument("--min-resolution", default="0",
+                        help="drop streams whose frame area is below this size, e.g. "
+                             "1280x720; 0 (the default) publishes every resolution, "
+                             "because a 720p floor would drop the 576-line feeds many "
+                             "地方台 still use -- read the run's resolution histogram first")
+    parser.add_argument("--max-resolution", default="0",
+                        help="drop streams whose frame area is above this size, e.g. "
+                             "3840x2160; 0 (the default) disables the limit")
+    parser.add_argument("--sort-by", default=",".join(DEFAULT_SORT_BY),
+                        help="comma-separated ranking keys, best first; choose from "
+                             f"{', '.join(SORT_KEYS)}")
     args = parser.parse_args(argv)
+    try:
+        args.min_pixels = parse_resolution(args.min_resolution)
+        args.max_pixels = parse_resolution(args.max_resolution)
+        args.sort_by = parse_sort_by(args.sort_by)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.min_pixels and args.max_pixels and args.max_pixels < args.min_pixels:
+        parser.error(f"--max-resolution {args.max_resolution} is smaller than "
+                     f"--min-resolution {args.min_resolution}, which would drop every stream")
     try:
         channels = collect(args); txt, m3u = render_outputs(channels)
         atomic_write(args.output_txt, txt)

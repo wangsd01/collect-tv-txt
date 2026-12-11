@@ -10,6 +10,7 @@ HLS, UDP, RTP, and RTSP without protocol-specific parsing.
 import re
 import subprocess
 import time
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 OK = "OK"
@@ -25,6 +26,8 @@ UNKNOWN_ERROR = "UNKNOWN_ERROR"
 BLACK_SCREEN = "BLACK_SCREEN"
 FROZEN_VIDEO = "FROZEN_VIDEO"
 NO_VIDEO_TRACK = "NO_VIDEO_TRACK"
+LOW_RESOLUTION = "LOW_RESOLUTION"
+HIGH_RESOLUTION = "HIGH_RESOLUTION"
 
 # Errors worth a single retry -- likely a transient network blip rather than
 # a permanently dead or blocked source.
@@ -34,6 +37,65 @@ _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
 )
+
+
+# Frame heights used to bucket streams for ranking.  Ranking on the raw pixel
+# count would let an eight-pixel height difference (1920x1088 vs. 1920x1080)
+# outrank a much smoother feed; within one rung, speed decides instead.
+_RESOLUTION_RUNGS = (2160, 1440, 1080, 720, 576, 480, 360, 240)
+
+
+class StreamInfo(NamedTuple):
+    """What a single ffprobe call can tell us about a stream.
+
+    An all-default instance means "never probed": callers that reject a
+    candidate before probing it (a manual override, a VOD playlist) still have
+    a StreamInfo to pass along.
+    """
+
+    has_video: bool = False
+    has_audio: bool = False
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    error: str = OK
+
+    @property
+    def pixels(self):
+        """Frame area, or 0 when ffprobe reported no frame size."""
+        return self.width * self.height
+
+    @property
+    def resolution(self):
+        """"1920x1080", or "" when ffprobe reported no frame size."""
+        return f"{self.width}x{self.height}" if self.pixels else ""
+
+    @property
+    def tier(self):
+        """Ranking rung for this frame height; 0 when the size is unknown."""
+        for rung in _RESOLUTION_RUNGS:
+            if self.height >= rung:
+                return rung
+        return 0
+
+
+def _parse_int(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_frame_rate(value):
+    """Convert ffprobe's rational frame rate ("30000/1001") into fps."""
+    numerator, separator, denominator = str(value).partition("/")
+    try:
+        if not separator:
+            return max(0.0, float(numerator))
+        divisor = float(denominator)
+        return max(0.0, float(numerator) / divisor) if divisor else 0.0
+    except ValueError:
+        return 0.0
 
 
 def _classify_ffmpeg_error(stderr_text):
@@ -86,13 +148,28 @@ def _decode_attempt(url, decode_seconds, hard_timeout, user_agent):
     return True, OK, elapsed
 
 
-def check_stream_tracks(url, connect_grace=5, user_agent=_DEFAULT_USER_AGENT):
-    """Inspect stream types and require a video track; audio is optional."""
+def probe_stream_info(url, connect_grace=5, user_agent=_DEFAULT_USER_AGENT):
+    """Inspect a stream's tracks, frame size and frame rate in one ffprobe call.
+
+    Frame size and frame rate come from the same stream headers ffprobe already
+    reads to answer the "is there a video track?" question, so asking for them
+    costs no extra connection, download or decode.
+
+    The output is parsed as key=value pairs (``nk=0``) rather than by field
+    position, because ffprobe emits the fields in its own order regardless of
+    the order requested, and omits the ones a stream does not have -- an audio
+    track prints as ``codec_type=audio,r_frame_rate=0/0``, two fields where a
+    video track prints four.  Parsing that positionally would read a frame rate
+    as a width.
+
+    Returns a StreamInfo.
+    """
     cmd = ["ffprobe", "-v", "error"]
     if urlparse(url).scheme in {"http", "https"}:
         cmd.extend(("-user_agent", user_agent))
     cmd.extend((
-        "-show_entries", "stream=codec_type", "-of", "csv=p=0", url,
+        "-show_entries", "stream=codec_type,width,height,r_frame_rate",
+        "-of", "csv=p=0:nk=0", url,
     ))
     try:
         result = subprocess.run(
@@ -100,16 +177,46 @@ def check_stream_tracks(url, connect_grace=5, user_agent=_DEFAULT_USER_AGENT):
             timeout=connect_grace + 5,
         )
     except subprocess.TimeoutExpired:
-        return False, False, TIMEOUT
+        return StreamInfo(error=TIMEOUT)
     except FileNotFoundError:
         raise RuntimeError("ffprobe not found on PATH -- install ffmpeg to inspect stream tracks")
 
     if result.returncode != 0:
         error = _classify_ffmpeg_error(result.stderr.decode("utf-8", errors="replace"))
-        return False, False, error
-    track_types = set(result.stdout.decode("utf-8", errors="replace").splitlines())
-    has_video, has_audio = "video" in track_types, "audio" in track_types
-    return has_video, has_audio, OK if has_video else NO_VIDEO_TRACK
+        return StreamInfo(error=error)
+
+    has_audio = False
+    video_tracks = []
+    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        fields = dict(
+            field.split("=", 1) for field in line.split(",") if "=" in field
+        )
+        codec_type = fields.get("codec_type")
+        if codec_type == "audio":
+            has_audio = True
+        elif codec_type == "video":
+            video_tracks.append((
+                _parse_int(fields.get("width")),
+                _parse_int(fields.get("height")),
+                _parse_frame_rate(fields.get("r_frame_rate", "")),
+            ))
+
+    # Several video tracks is rare but legal; keep the largest, which is the
+    # programme feed rather than an embedded thumbnail or preview track.
+    width, height, fps = max(
+        video_tracks, key=lambda track: track[0] * track[1], default=(0, 0, 0.0),
+    )
+    return StreamInfo(
+        has_video=bool(video_tracks), has_audio=has_audio,
+        width=width, height=height, fps=fps,
+        error=OK if video_tracks else NO_VIDEO_TRACK,
+    )
+
+
+def check_stream_tracks(url, connect_grace=5, user_agent=_DEFAULT_USER_AGENT):
+    """Require a video track; audio is optional.  See probe_stream_info()."""
+    info = probe_stream_info(url, connect_grace=connect_grace, user_agent=user_agent)
+    return info.has_video, info.has_audio, info.error
 
 
 def check_stream_quality(url, decode_seconds=5, connect_grace=5, retries=1,
