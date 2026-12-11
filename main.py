@@ -56,6 +56,7 @@ SOURCE_URLS = [
     "https://raw.githubusercontent.com/zuomy2021/tv/refs/heads/main/iptv.txt",
     "https://raw.githubusercontent.com/best-fan/iptv-sources/master/cn_all.m3u8",
     "https://raw.githubusercontent.com/frankwuzp/iptv-cn/main/tv-ipv4-cmcc.m3u",
+    "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live.m3u",
     # 山东省级及济南频道专项源（最近核验更新于 2026-07）
     "https://raw.githubusercontent.com/sggc/SDU-IPTV-PRO/main/SDM-Unicast.m3u",
     # 港澳台频道清单（公开 GitHub 源，内容为 M3U）
