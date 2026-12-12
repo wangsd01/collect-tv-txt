@@ -32,3 +32,13 @@ like something else:
 
 Plain `git` needs none of this: it reads the system config and talks to origin
 over ssh normally, sandbox included. Apply these two workarounds to `gh` alone.
+
+### Running the tests
+
+Use `.venv/bin/python -m unittest discover -s tests`.
+
+A bare `python` is miniconda's and has no `cv2`, so
+`tests/test_analyze_content.py` dies on import, via
+`scripts/analyze_content.py` -> `my_tv_collect/logo_match.py`. That error is
+the interpreter, not the change under test. CI is right to use a bare
+`python`: it installs `requirements.txt` first.
